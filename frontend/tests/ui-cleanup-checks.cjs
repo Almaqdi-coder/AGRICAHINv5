@@ -1,0 +1,41 @@
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+module.exports = async function checkCleanup(page, select) {
+  await page.setViewportSize({width:1440,height:1000});
+  await page.evaluate(() => showScreen('home'));
+  assert.equal(await page.locator('#screen-home h1').count(), 1);
+  assert.equal(await page.locator('.product-discovery,.farm-gallery,.metric-band,.next-record,.verify-banner').count(), 0);
+  assert.equal(await page.locator('#home-products .product img').count(), 3);
+  await page.locator('.home-journey > summary').click();
+  await page.click('#route-standard');
+  await page.locator('#journey-steps button').last().click();
+  assert.match(await page.locator('#journey-detail').innerText(), /retailer|consumer/i);
+  assert.equal(await page.locator('#route-standard').getAttribute('aria-pressed'), 'true');
+  await page.click('#route-controlled');
+  assert.match(await page.locator('#journey-steps').innerText(), /Register/);
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+  await page.locator('.home-journey > summary').click();
+  await page.screenshot({path:path.join(__dirname,'cleanup-home-mobile.png'),fullPage:true});
+  await page.setViewportSize({width:1440,height:1000});
+  await page.screenshot({path:path.join(__dirname,'cleanup-home-desktop.png'),fullPage:true});
+
+  await select(2,'farmer','batches');
+  await page.fill('#producer-search','  Hadramout  ');
+  const cards=page.locator('#producer-cards [data-batch]');
+  assert.ok(await cards.count() > 0, 'Batch search ignores surrounding whitespace');
+  await cards.first().focus();
+  await page.evaluate(() => window.cleanupCard=document.activeElement);
+  await page.locator('#screen-farmer .app-title h1').click();
+  assert.equal(await page.evaluate(() => cleanupCard.isConnected), true, 'Unrelated clicks preserve the card DOM');
+  await cards.first().press('Enter');
+  assert.equal(await page.locator('#producer-detail').evaluate(e=>e.open), true);
+  assert.equal(await page.locator('#producer-detail').getAttribute('aria-labelledby'), 'producer-detail-title');
+  assert.equal(await page.locator('#producer-detail-title').count(), 1);
+  await page.keyboard.press('Escape');
+  await page.fill('#producer-search','no-such-record');
+  assert.equal(await cards.count(), 0);
+  assert.equal(await page.locator('#pd-no-match').isVisible(), true);
+  await page.fill('#producer-search','');
+};

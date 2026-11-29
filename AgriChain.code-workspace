@@ -1,0 +1,11 @@
+{
+	"folders": [
+		{
+			"path": "."
+		}
+	],
+	"settings": {
+		"terminal.integrated.scrollback": 100000,
+		"r.lsp.promptToInstall": false
+	}
+}

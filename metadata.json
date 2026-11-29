@@ -1,0 +1,6 @@
+{
+  "name": "AgriChain",
+  "description": "Agricultural product traceability and package-level verification platform for coffee, honey, and dates from Hadramout, Yemen.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

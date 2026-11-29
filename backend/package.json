@@ -1,0 +1,30 @@
+{
+  "name": "agrichain-backend-step-2",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "compile": "node scripts/compile.js",
+    "test": "npm run compile && node --test --test-concurrency=1 test/registry.test.js",
+    "node": "node scripts/persistent-node.js",
+    "deploy:local": "npm run compile && node scripts/deploy-local.js",
+    "demo:local": "node scripts/demo-local.js",
+    "check:js": "node --check hardhat.config.js && node --check scripts/compile.js && node --check scripts/local-provider.js && node --check scripts/deploy-local.js && node --check scripts/demo-local.js && node --check test/registry.test.js",
+    "node:temporary": "hardhat node --network local --hostname 127.0.0.1",
+    "compile:products": "node scripts/compile-products.js",
+    "test:products": "npm run compile:products && node --test --test-concurrency=1 test/products.test.js",
+    "compile:packages": "node scripts/compile-packages.js",
+    "test:packages": "npm run compile:packages && node --test --test-concurrency=1 test/packages.test.js",
+    "compile:assurance": "node scripts/compile-assurance.js",
+    "compile:inputs": "node scripts/compile-inputs.js"
+  },
+  "devDependencies": {
+    "@openzeppelin/contracts": "5.4.0",
+    "ethers": "6.15.0",
+    "hardhat": "3.0.6",
+    "solc": "0.8.30"
+  }
+}

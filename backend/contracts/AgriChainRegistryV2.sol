@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: MIT
+pragma solidity 0.8.30;
+
+import {AccessControlDefaultAdminRules} from "@openzeppelin/contracts/access/extensions/AccessControlDefaultAdminRules.sol";
+
+/// @notice Agricultural record registry. Records are attestations, not proof of physical truth.
+/// @dev No payments, proxy upgrades or external calls. CIDs are public references.
+contract AgriChainRegistryV2 is AccessControlDefaultAdminRules {
+    bytes32 public constant SUPPLIER_ROLE = keccak256("SUPPLIER_ROLE");
+    bytes32 public constant FARMER_ROLE = keccak256("FARMER_ROLE");
+    bytes32 public constant CERTIFIER_ROLE = keccak256("CERTIFIER_ROLE");
+    bytes32 public constant TRANSPORTER_ROLE = keccak256("TRANSPORTER_ROLE");
+    bytes32 public constant RETAILER_ROLE = keccak256("RETAILER_ROLE");
+    bytes32 public constant PACKAGER_ROLE = keccak256("PACKAGER_ROLE");
+    bytes32 public constant PRODUCER_ROLE = FARMER_ROLE;
+    uint256 public constant registryVersion = 2;
+    uint256 public constant MAX_INPUTS = 20;
+    uint256 public constant MAX_REFERENCE_BYTES = 200;
+
+    enum Unit { Gram, Millilitre, Count }
+    enum Compliance { Pending, Compliant, NonCompliant }
+    enum Decision { ChangesRequested, Approved }
+    enum CertificateType { Organic, QualityAssurance, OriginVerification }
+    enum Custody { Registered, InTransit, Delivered, Received }
+
+    struct Stakeholder { string profileCID; uint64 registeredAt; bool exists; }
+    struct InputRecord {
+        uint256 id;
+        address supplier;
+        address farmer;
+        uint256 quantity;
+        Unit unit;
+        Compliance compliance;
+        string metadataCID;
+        uint64 createdAt;
+    }
+    struct Batch {
+        uint256 id;
+        address farmer;
+        uint256[] inputIds;
+        uint256 weightGrams;
+        uint64 harvestTime;
+        string metadataCID;
+        address transporter;
+        address retailer;
+        Custody custody;
+        uint256 latestReviewId;
+        uint256 currentCertificateId;
+        uint256 checkpointCount;
+        uint64 createdAt;
+    }
+    struct Review {
+        uint256 id;
+        uint256 batchId;
+        address certifier;
+        Decision decision;
+        bool originChecked;
+        bool inputsChecked;
+        string assessmentCID;
+        uint64 createdAt;
+    }
+    struct Certificate {
+        uint256 id;
+        uint256 batchId;
+        uint256 reviewId;
+        address issuer;
+        CertificateType certificateType;
+        string evidenceCID;
+        uint64 expiresAt;
+        uint64 createdAt;
+        bool revoked;
+        string revocationReasonCID;
+    }
+    struct Conditions { int16 temperatureCentiC; uint16 humidityBasisPoints; }
+    struct Receipt { uint256 batchId; address retailer; string outletCID; uint64 receivedAt; }
+
+    enum Product { Coffee, Honey, Dates }
+    enum Assurance { Standard, Controlled }
+    struct ProductDetails { Product category; Unit unit; uint256 quantity; Assurance assurance; string productionEvidenceCID; }
+    struct Package { uint256 id; uint256 quantity; string seal; }
+    struct Packing {
+        address certifier; address packager; address packedBy;
+        bool received; bool packed; bool released; bool collectionChecked; bool receiptChecked;
+        bool onHold; bool cancelled; uint256 reviewId;
+        string facilityCID; string evidenceCID; string issueCID; string resolutionCID;
+    }
+    mapping(uint256 => ProductDetails) private _products;
+    mapping(uint256 => Packing) private _packing;
+    mapping(uint256 => Package[]) private _packages;
+    mapping(bytes32 => bool) private _usedSeals;
+    uint256 public nextPackageId = 1;
+    error UseProductWorkflow(); error PackingLocked(); error NotIndependent(); error FacilityReceiptRequired();
+    error PackingIncomplete(); error PackageMismatch(); error DuplicateSeal(); error OnHold(); error InvalidSeal();
+    event ProductRegistered(uint256 indexed batchId, Product category, Unit unit, uint256 quantity, Assurance assurance);
+    event PackagerAssigned(uint256 indexed batchId, address indexed certifier, address indexed packager);
+    event FacilityReceived(uint256 indexed batchId, address indexed packager, string evidenceCID);
+    event BatchPacked(uint256 indexed batchId, address indexed packedBy, uint256 packageCount, string evidenceCID);
+    event PackingReleased(uint256 indexed batchId, address indexed packedBy);
+    event PackagesChecked(uint256 indexed batchId, address indexed checker, bool retail);
+    event DiscrepancyReported(uint256 indexed batchId, address indexed reporter, string evidenceCID);
+    event DiscrepancyResolved(uint256 indexed batchId, address indexed certifier, bool cancelled, string evidenceCID);
+
+    function registerProductBatch(Product category, Unit unit, uint256 quantity, uint64 harvestTime,
+        uint256[] calldata inputIds, Assurance assurance, string calldata metadataCID, string calldata productionEvidenceCID)
+        external onlyRole(FARMER_ROLE) returns (uint256 id)
+    {
+        if (inputIds.length > MAX_INPUTS) revert InvalidInputCount();
+        if (quantity == 0) revert InvalidQuantity();
+        if (unit == Unit.Millilitre && category != Product.Honey) revert InvalidQuantity();
+        if (harvestTime == 0 || harvestTime > block.timestamp) revert InvalidHarvest();
+        _reference(metadataCID);
+        // Producers such as beekeepers need not invent a supplier input. Their
+        // production evidence is still mandatory and reviewed by the certifier.
+        _reference(productionEvidenceCID);
+        for (uint256 i; i < inputIds.length; ++i) {
+            if (_input(inputIds[i]).farmer != msg.sender) revert WrongInputFarmer(inputIds[i]);
+            for (uint256 j; j < i; ++j) if (inputIds[j] == inputIds[i]) revert DuplicateInput(inputIds[i]);
+        }
+        id = nextBatchId++;
+        Batch storage batch = _batches[id];
+        batch.id=id; batch.farmer=msg.sender; batch.inputIds=inputIds;
+        batch.weightGrams=unit==Unit.Gram ? quantity : 0;
+        batch.harvestTime=harvestTime; batch.metadataCID=metadataCID; batch.createdAt=uint64(block.timestamp);
+        _products[id]=ProductDetails(category,unit,quantity,assurance,productionEvidenceCID);
+        emit BatchRegistered(id,msg.sender,batch.createdAt);
+        emit ProductRegistered(id,category,unit,quantity,assurance);
+    }
+
+    function assignPackager(uint256 batchId, address packager) external onlyRole(CERTIFIER_ROLE) {
+        Batch storage b=_batch(batchId); Packing storage p=_packing[batchId];
+        if (_products[batchId].assurance!=Assurance.Controlled || p.received || p.packed || p.cancelled) revert PackingLocked();
+        if (msg.sender==b.farmer || packager==b.farmer || packager==msg.sender || packager==b.transporter || packager==b.retailer) revert NotIndependent();
+        if (p.certifier!=address(0) && p.certifier!=msg.sender) revert WrongAssignee();
+        _registered(packager); _checkRole(PACKAGER_ROLE,packager);
+        p.certifier=msg.sender; p.packager=packager;
+        emit PackagerAssigned(batchId,msg.sender,packager);
+    }
+    function receiveForPacking(uint256 batchId, uint256 quantity, string calldata evidenceCID) external onlyRole(PACKAGER_ROLE) {
+        _batch(batchId); _clear(batchId); Packing storage p=_packing[batchId];
+        if (p.packager!=msg.sender) revert WrongAssignee();
+        if (p.received || p.packed) revert PackingLocked();
+        if (quantity!=_products[batchId].quantity) revert InvalidQuantity();
+        _reference(evidenceCID); p.received=true; p.facilityCID=evidenceCID;
+        emit FacilityReceived(batchId,msg.sender,evidenceCID);
+    }
+    function sealBatch(uint256 batchId, uint256[] calldata quantities, string[] calldata seals, string calldata evidenceCID) external {
+        Batch storage b=_batch(batchId); Packing storage p=_packing[batchId]; _clear(batchId);
+        bool controlled=_products[batchId].assurance==Assurance.Controlled;
+        _checkRole(controlled ? PACKAGER_ROLE : FARMER_ROLE,msg.sender);
+        if (msg.sender!=(controlled ? p.packager : b.farmer)) revert WrongAssignee();
+        if (controlled && !p.received) revert FacilityReceiptRequired();
+        if (p.packed || b.custody!=Custody.Registered) revert PackingLocked();
+        if (!isCertificateValid(b.currentCertificateId)) revert InvalidCertificate();
+        if (quantities.length==0 || quantities.length>100 || quantities.length!=seals.length) revert PackageMismatch();
+        _reference(evidenceCID); uint256 sum;
+        for(uint256 i;i<quantities.length;++i) {
+            if(quantities[i]==0) revert InvalidQuantity(); sum+=quantities[i];
+            bytes memory text=bytes(seals[i]);
+            if (text.length>64 || (controlled && text.length==0)) revert InvalidSeal();
+            if(text.length>0) {
+                for(uint256 j;j<text.length;++j) if(!((text[j]>=0x41&&text[j]<=0x5a)||(text[j]>=0x30&&text[j]<=0x39)||text[j]==0x2d)) revert InvalidSeal();
+                bytes32 key=keccak256(text); if(_usedSeals[key]) revert DuplicateSeal(); _usedSeals[key]=true;
+            }
+            _packages[batchId].push(Package(nextPackageId++,quantities[i],seals[i]));
+        }
+        if(sum!=_products[batchId].quantity) revert InvalidQuantity();
+        p.packedBy=msg.sender; p.packed=true; p.reviewId=b.latestReviewId; p.evidenceCID=evidenceCID;
+        emit BatchPacked(batchId,msg.sender,quantities.length,evidenceCID);
+    }
+    function releasePacking(uint256 batchId) external {
+        Batch storage b=_batch(batchId); Packing storage p=_packing[batchId]; _clear(batchId);
+        _checkRole(_products[batchId].assurance==Assurance.Controlled ? PACKAGER_ROLE : FARMER_ROLE,msg.sender);
+        if(msg.sender!=p.packedBy) revert WrongAssignee();
+        if(!p.packed || p.released || p.reviewId!=b.latestReviewId) revert PackingIncomplete();
+        if(!isCertificateValid(b.currentCertificateId)) revert InvalidCertificate();
+        p.released=true; emit PackingReleased(batchId,msg.sender);
+    }
+    function collectCheckedBatch(uint256 batchId, uint256[] calldata packageIds, string[] calldata seals,
+        uint256 quantity, Conditions calldata conditions, string calldata locationCID) external onlyRole(TRANSPORTER_ROLE)
+    {
+        Batch storage b=_batch(batchId); Packing storage p=_packing[batchId]; _clear(batchId);
+        _custody(b,Custody.Registered);
+        if(b.transporter!=msg.sender) revert WrongAssignee();
+        _registered(b.retailer); _checkRole(RETAILER_ROLE,b.retailer);
+        if(!p.released || p.reviewId!=b.latestReviewId) revert PackingIncomplete();
+        if(!isCertificateValid(b.currentCertificateId)) revert InvalidCertificate();
+        _matchPackages(batchId,packageIds,seals,quantity);
+        p.collectionChecked=true; emit PackagesChecked(batchId,msg.sender,false);
+        _checkpoint(b,Custody.InTransit,conditions,locationCID);
+    }
+    function confirmCheckedReceipt(uint256 batchId, uint256[] calldata packageIds, string[] calldata seals,
+        uint256 quantity, string calldata outletCID) external onlyRole(RETAILER_ROLE)
+    {
+        Batch storage b=_batch(batchId); _clear(batchId); _custody(b,Custody.Delivered);
+        if(b.retailer!=msg.sender) revert WrongAssignee();
+        _matchPackages(batchId,packageIds,seals,quantity); _reference(outletCID);
+        _packing[batchId].receiptChecked=true; b.custody=Custody.Received;
+        _receipts[batchId]=Receipt(batchId,msg.sender,outletCID,uint64(block.timestamp));
+        emit PackagesChecked(batchId,msg.sender,true); emit ReceiptConfirmed(batchId,msg.sender,outletCID,uint64(block.timestamp));
+    }
+    function reportDiscrepancy(uint256 batchId, string calldata evidenceCID) external {
+        Batch storage b=_batch(batchId); Packing storage p=_packing[batchId];
+        bool allowed=(msg.sender==p.packager && hasRole(PACKAGER_ROLE,msg.sender)) ||
+          (msg.sender==b.transporter && hasRole(TRANSPORTER_ROLE,msg.sender)) ||
+          (msg.sender==b.retailer && hasRole(RETAILER_ROLE,msg.sender)) ||
+          (msg.sender==b.farmer && hasRole(FARMER_ROLE,msg.sender)) ||
+          (msg.sender!=b.farmer && hasRole(CERTIFIER_ROLE,msg.sender));
+        if(!allowed) revert WrongAssignee();
+        if(p.cancelled) revert PackingLocked();
+        _reference(evidenceCID); p.onHold=true; p.issueCID=evidenceCID;
+        emit DiscrepancyReported(batchId,msg.sender,evidenceCID);
+    }
+    function resolveDiscrepancy(uint256 batchId, bool cancelBatch, string calldata evidenceCID) external onlyRole(CERTIFIER_ROLE) {
+        Batch storage b=_batch(batchId); Packing storage p=_packing[batchId];
+        address reviewer=_products[batchId].assurance==Assurance.Controlled ? p.certifier : _reviews[b.latestReviewId].certifier;
+        if((reviewer!=address(0) && msg.sender!=reviewer) || msg.sender==b.farmer) revert WrongAssignee();
+        if(!p.onHold || p.cancelled) revert PackingLocked();
+        _reference(evidenceCID); p.resolutionCID=evidenceCID; p.cancelled=cancelBatch; p.onHold=false;
+        emit DiscrepancyResolved(batchId,msg.sender,cancelBatch,evidenceCID);
+    }
+    function getProduct(uint256 batchId) external view returns(ProductDetails memory) { _batch(batchId); return _products[batchId]; }
+    function getPacking(uint256 batchId) external view returns(Packing memory) { _batch(batchId); return _packing[batchId]; }
+    function getPackages(uint256 batchId) external view returns(Package[] memory) { _batch(batchId); return _packages[batchId]; }
+    function _clear(uint256 batchId) private view { if(_packing[batchId].onHold || _packing[batchId].cancelled) revert OnHold(); }
+    function _matchPackages(uint256 batchId,uint256[] calldata ids,string[] calldata seals,uint256 quantity) private view {
+        Package[] storage list=_packages[batchId];
+        if(ids.length!=list.length || seals.length!=list.length || quantity!=_products[batchId].quantity) revert PackageMismatch();
+        for(uint256 i;i<list.length;++i) if(ids[i]!=list[i].id || keccak256(bytes(seals[i]))!=keccak256(bytes(list[i].seal))) revert PackageMismatch();
+    }
+
+    mapping(address => Stakeholder) private _stakeholders;
+    mapping(uint256 => InputRecord) private _inputs;
+    mapping(uint256 => Batch) private _batches;
+    mapping(uint256 => Review) private _reviews;
+    mapping(uint256 => Certificate) private _certificates;
+    mapping(uint256 => Receipt) private _receipts;
+    uint256 public nextInputId = 1;
+    uint256 public nextBatchId = 1;
+    uint256 public nextReviewId = 1;
+    uint256 public nextCertificateId = 1;
+
+    error InvalidAddress();
+    error InvalidRole(bytes32 role);
+    error AlreadyRegistered(address wallet);
+    error Unregistered(address wallet);
+    error InvalidReference();
+    error InvalidQuantity();
+    error InvalidHarvest();
+    error InvalidInputCount();
+    error DuplicateInput(uint256 inputId);
+    error RecordNotFound(uint256 id);
+    error NotOwner();
+    error WrongInputFarmer(uint256 inputId);
+    error SelfCertification();
+    error IncompleteReview();
+    error NonCompliantInput(uint256 inputId);
+    error ReviewNotApproved();
+    error NotReviewAuthor();
+    error InvalidExpiry();
+    error NotIssuer();
+    error AlreadyRevoked();
+    error WrongCustody(Custody expected, Custody actual);
+    error WrongAssignee();
+    error MissingAssignment();
+    error InvalidCertificate();
+    error InvalidConditions();
+
+    event StakeholderRegistered(address indexed wallet, bytes32 indexed role, address indexed administrator, string profileCID);
+    event StakeholderProfileUpdated(address indexed wallet, address indexed administrator, string profileCID);
+    event InputRecorded(uint256 indexed inputId, address indexed supplier, address indexed farmer);
+    event BatchRegistered(uint256 indexed batchId, address indexed farmer, uint64 createdAt);
+    event LogisticsAssigned(uint256 indexed batchId, address indexed transporter, address indexed retailer);
+    event BatchReviewed(uint256 indexed batchId, uint256 indexed reviewId, address indexed certifier, Decision decision);
+    event CertificateIssued(uint256 indexed batchId, uint256 indexed certificateId, address indexed issuer, uint256 reviewId);
+    event CertificateRevoked(uint256 indexed batchId, uint256 indexed certificateId, address indexed issuer, string reasonCID);
+    event CheckpointRecorded(uint256 indexed batchId, uint256 indexed sequence, address indexed transporter,
+        Custody custody, int16 temperatureCentiC, uint16 humidityBasisPoints, string locationCID, uint64 recordedAt);
+    event ReceiptConfirmed(uint256 indexed batchId, address indexed retailer, string outletCID, uint64 receivedAt);
+
+    constructor(address initialAdmin, uint48 adminTransferDelay)
+        AccessControlDefaultAdminRules(adminTransferDelay, initialAdmin) {}
+
+    function registerStakeholder(address wallet, bytes32 role, string calldata profileCID)
+        external onlyRole(DEFAULT_ADMIN_ROLE)
+    {
+        if (wallet == address(0)) revert InvalidAddress();
+        _operationalRole(role);
+        _reference(profileCID);
+        if (_stakeholders[wallet].exists) revert AlreadyRegistered(wallet);
+        _stakeholders[wallet] = Stakeholder(profileCID, uint64(block.timestamp), true);
+        _grantRole(role, wallet);
+        emit StakeholderRegistered(wallet, role, msg.sender, profileCID);
+    }
+
+    /// @dev Closes the inherited grantRole path to unregistered or unknown operational roles.
+    /// Default admin transfers continue through AccessControlDefaultAdminRules.
+    function grantRole(bytes32 role, address account) public override onlyRole(DEFAULT_ADMIN_ROLE) {
+        _operationalRole(role);
+        _registered(account);
+        super.grantRole(role, account);
+    }
+
+    function updateStakeholderProfile(address wallet, string calldata profileCID)
+        external onlyRole(DEFAULT_ADMIN_ROLE)
+    {
+        _registered(wallet);
+        _reference(profileCID);
+        _stakeholders[wallet].profileCID = profileCID;
+        emit StakeholderProfileUpdated(wallet, msg.sender, profileCID);
+    }
+
+    function recordInput(address farmer, uint256 quantity, Unit unit, Compliance compliance, string calldata metadataCID)
+        external onlyRole(SUPPLIER_ROLE) returns (uint256 id)
+    {
+        _registered(farmer);
+        _checkRole(FARMER_ROLE, farmer);
+        if (quantity == 0) revert InvalidQuantity();
+        _reference(metadataCID);
+        id = nextInputId++;
+        _inputs[id] = InputRecord(id, msg.sender, farmer, quantity, unit, compliance, metadataCID, uint64(block.timestamp));
+        emit InputRecorded(id, msg.sender, farmer);
+    }
+
+    function registerBatch(uint256[] calldata, uint256, uint64, string calldata) external pure returns (uint256) {
+        revert UseProductWorkflow();
+    }
+
+    function assignLogistics(uint256 batchId, address transporter, address retailer) external onlyRole(FARMER_ROLE) {
+        Batch storage batch = _batch(batchId);
+        if (batch.farmer != msg.sender) revert NotOwner();
+        _custody(batch, Custody.Registered);
+        _registered(transporter);
+        _registered(retailer);
+        _checkRole(TRANSPORTER_ROLE, transporter);
+        _checkRole(RETAILER_ROLE, retailer);
+        Packing storage p = _packing[batchId];
+        if (p.released) revert PackingLocked();
+        if (transporter == p.packager || retailer == p.packager) revert NotIndependent();
+        batch.transporter = transporter;
+        batch.retailer = retailer;
+        emit LogisticsAssigned(batchId, transporter, retailer);
+    }
+
+    function reviewProductBatch(uint256 batchId, Decision decision, bool originChecked, bool inputsChecked, bool productChecked, string calldata assessmentCID)
+        external onlyRole(CERTIFIER_ROLE) returns (uint256 id)
+    {
+        Batch storage batch = _batch(batchId);
+        if (batch.farmer == msg.sender) revert SelfCertification();
+        Packing storage p = _packing[batchId];
+        if (p.cancelled || p.released || p.packed) revert PackingLocked();
+        if (_products[batchId].assurance == Assurance.Controlled && (p.certifier != msg.sender || !p.received)) revert FacilityReceiptRequired();
+        if (decision == Decision.Approved && !productChecked) revert IncompleteReview();
+        _reference(assessmentCID);
+        if (decision == Decision.Approved) {
+            if (!originChecked || !inputsChecked) revert IncompleteReview();
+            for (uint256 i; i < batch.inputIds.length; ++i) {
+                uint256 inputId = batch.inputIds[i];
+                if (_inputs[inputId].compliance != Compliance.Compliant) revert NonCompliantInput(inputId);
+            }
+        }
+        id = nextReviewId++;
+        _reviews[id] = Review(id, batchId, msg.sender, decision, originChecked, inputsChecked, assessmentCID, uint64(block.timestamp));
+        batch.latestReviewId = id;
+        emit BatchReviewed(batchId, id, msg.sender, decision);
+    }
+
+    function issueCertificate(uint256 batchId, uint256 reviewId, CertificateType certificateType, string calldata evidenceCID, uint64 expiresAt)
+        external onlyRole(CERTIFIER_ROLE) returns (uint256 id)
+    {
+        Batch storage batch = _batch(batchId);
+        if (batch.farmer == msg.sender) revert SelfCertification();
+        Review storage review = _review(reviewId);
+        if (review.batchId != batchId || batch.latestReviewId != reviewId || review.decision != Decision.Approved) revert ReviewNotApproved();
+        if (review.certifier != msg.sender) revert NotReviewAuthor();
+        if (expiresAt <= block.timestamp) revert InvalidExpiry();
+        _reference(evidenceCID);
+        id = nextCertificateId++;
+        _certificates[id] = Certificate(id, batchId, reviewId, msg.sender, certificateType, evidenceCID, expiresAt,
+            uint64(block.timestamp), false, "");
+        batch.currentCertificateId = id;
+        emit CertificateIssued(batchId, id, msg.sender, reviewId);
+    }
+
+    function revokeCertificate(uint256 certificateId, string calldata reasonCID) external onlyRole(CERTIFIER_ROLE) {
+        Certificate storage certificate = _certificate(certificateId);
+        if (certificate.issuer != msg.sender) revert NotIssuer();
+        if (certificate.revoked) revert AlreadyRevoked();
+        _reference(reasonCID);
+        certificate.revoked = true;
+        certificate.revocationReasonCID = reasonCID;
+        emit CertificateRevoked(certificate.batchId, certificateId, msg.sender, reasonCID);
+    }
+
+    /// @notice True only for the selected certificate against the latest approved review.
+    function isCertificateValid(uint256 certificateId) public view returns (bool) {
+        Certificate storage certificate = _certificates[certificateId];
+        if (certificate.id == 0 || certificate.revoked || certificate.expiresAt <= block.timestamp) return false;
+        Batch storage batch = _batches[certificate.batchId];
+        return batch.currentCertificateId == certificateId && batch.latestReviewId == certificate.reviewId
+            && _reviews[certificate.reviewId].decision == Decision.Approved;
+    }
+
+    function collectBatch(uint256, Conditions calldata, string calldata) external pure { revert UseProductWorkflow(); }
+
+    function recordCheckpoint(uint256 batchId, Conditions calldata conditions, string calldata locationCID)
+        external onlyRole(TRANSPORTER_ROLE)
+    {
+        Batch storage batch = _batch(batchId);
+        _clear(batchId);
+        _custody(batch, Custody.InTransit);
+        if (batch.transporter != msg.sender) revert WrongAssignee();
+        _checkpoint(batch, Custody.InTransit, conditions, locationCID);
+    }
+
+    function deliverBatch(uint256 batchId, Conditions calldata conditions, string calldata locationCID)
+        external onlyRole(TRANSPORTER_ROLE)
+    {
+        Batch storage batch = _batch(batchId);
+        _clear(batchId);
+        _custody(batch, Custody.InTransit);
+        if (batch.transporter != msg.sender) revert WrongAssignee();
+        // Certification can expire in transit: preserve the physical delivery fact.
+        _checkpoint(batch, Custody.Delivered, conditions, locationCID);
+    }
+
+    function confirmReceipt(uint256, string calldata) external pure { revert UseProductWorkflow(); }
+
+    function getStakeholder(address wallet) external view returns (Stakeholder memory) { _registered(wallet); return _stakeholders[wallet]; }
+    function getInput(uint256 id) external view returns (InputRecord memory) { return _input(id); }
+    function getBatch(uint256 id) external view returns (Batch memory) { return _batch(id); }
+    function getReview(uint256 id) external view returns (Review memory) { return _review(id); }
+    function getCertificate(uint256 id) external view returns (Certificate memory) { return _certificate(id); }
+    function getReceipt(uint256 batchId) external view returns (Receipt memory) {
+        if (_receipts[batchId].batchId == 0) revert RecordNotFound(batchId);
+        return _receipts[batchId];
+    }
+
+    function _checkpoint(Batch storage batch, Custody next, Conditions calldata conditions, string calldata locationCID) private {
+        if (conditions.temperatureCentiC < -5000 || conditions.temperatureCentiC > 8000 || conditions.humidityBasisPoints > 10000)
+            revert InvalidConditions();
+        _reference(locationCID);
+        batch.custody = next;
+        ++batch.checkpointCount;
+        emit CheckpointRecorded(batch.id, batch.checkpointCount, msg.sender, next,
+            conditions.temperatureCentiC, conditions.humidityBasisPoints, locationCID, uint64(block.timestamp));
+    }
+    function _operationalRole(bytes32 role) private pure {
+        if (role != SUPPLIER_ROLE && role != FARMER_ROLE && role != CERTIFIER_ROLE && role != TRANSPORTER_ROLE && role != RETAILER_ROLE && role != PACKAGER_ROLE)
+            revert InvalidRole(role);
+    }
+    function _registered(address wallet) private view {
+        if (!_stakeholders[wallet].exists) revert Unregistered(wallet);
+    }
+    function _reference(string calldata cid) private pure {
+        if (bytes(cid).length == 0 || bytes(cid).length > MAX_REFERENCE_BYTES) revert InvalidReference();
+    }
+    function _custody(Batch storage batch, Custody expected) private view {
+        if (batch.custody != expected) revert WrongCustody(expected, batch.custody);
+    }
+    function _input(uint256 id) private view returns (InputRecord storage record) {
+        record = _inputs[id]; if (record.id == 0) revert RecordNotFound(id);
+    }
+    function _batch(uint256 id) private view returns (Batch storage record) {
+        record = _batches[id]; if (record.id == 0) revert RecordNotFound(id);
+    }
+    function _review(uint256 id) private view returns (Review storage record) {
+        record = _reviews[id]; if (record.id == 0) revert RecordNotFound(id);
+    }
+    function _certificate(uint256 id) private view returns (Certificate storage record) {
+        record = _certificates[id]; if (record.id == 0) revert RecordNotFound(id);
+    }
+}
+

@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AgriChain | Hadramout Agricultural Traceability</title>
+    <meta
+      name="description"
+      content="Trace Sidr honey, Yemeni highland coffee, and Hadramout dates from registered agricultural inputs to sealed packages, digital certification, and retail verification."
+    />
+    <meta property="og:title" content="AgriChain | Hadramout Agricultural Traceability" />
+    <meta
+      property="og:description"
+      content="Trace Sidr honey, Yemeni highland coffee, and Hadramout dates from registered agricultural inputs to sealed packages, digital certification, and retail verification."
+    />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="theme-color" content="#165B3D" />
+    <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,500;9..144,600;9..144,700&family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/css/main.css" />
+  </head>
+  <body>
+    <a href="#main-viewport" class="skip-link">Skip to main content</a>
+
+    <header class="site-header">
+      <div class="header-inner">
+        <a href="#home" class="brand-wordmark" data-nav="home">AgriChain</a>
+
+        <nav class="main-nav" aria-label="Primary navigation">
+          <a href="#produce" data-nav-anchor="produce">Produce</a>
+          <a href="#journey" data-nav-anchor="journey">Traceability</a>
+          <a href="#workspaces" data-nav-anchor="workspaces">Workspaces</a>
+          <a href="#ledger" data-nav="ledger">Ledger</a>
+        </nav>
+
+        <div class="header-action">
+          <button type="button" class="btn btn-primary" id="header-verify-btn">
+            Verify Seal
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main id="main-viewport" tabindex="-1"></main>
+
+    <footer class="site-footer">
+      <div class="footer-inner">
+        <div class="footer-brand">
+          <span class="footer-title">AgriChain</span>
+          <p class="footer-copy">
+            Package-level agricultural traceability for Sidr honey, highland coffee, and oasis dates across Hadramout, Yemen.
+          </p>
+        </div>
+        <div class="footer-links">
+          <a href="#home" data-nav="home">Overview</a>
+          <a href="#verify" data-nav="verify">Verify Seal</a>
+          <a href="#workspace/farmer" data-nav="workspace/farmer">Producer Workspace</a>
+          <a href="#ledger" data-nav="ledger">Blockchain Ledger</a>
+        </div>
+        <div class="footer-meta">
+          <span>AgriChainRegistry v5 · Chain 31337</span>
+          <span>Records support traceability alongside physical seal inspection.</span>
+        </div>
+      </div>
+    </footer>
+
+    <dialog id="app-dialog" class="app-dialog" aria-labelledby="dialog-title"></dialog>
+    <div id="app-toast" class="toast" role="status" aria-live="polite"></div>
+
+    <script type="module" src="/js/main.js"></script>
+  </body>
+</html>
