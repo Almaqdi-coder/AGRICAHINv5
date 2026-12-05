@@ -2262,6 +2262,138 @@ tbody tr:hover {
   }
 }
 
+/* Role Access Control Gate & Lock Indicators */
+.access-gate-panel {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 56px 24px 72px;
+}
+
+.access-gate-card {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  padding: 32px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.access-gate-card h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(24px, 3vw, 30px);
+  line-height: 1.2;
+}
+
+.access-gate-card > p {
+  margin: 0;
+  color: var(--text-secondary);
+  line-height: 1.6;
+  max-width: 60ch;
+}
+
+.access-gate-meta {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px 20px;
+  padding: 14px 16px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+}
+
+.access-gate-meta span {
+  display: block;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.access-gate-meta strong,
+.access-gate-meta code {
+  display: block;
+  margin-top: 2px;
+  font-size: 13.5px;
+  word-break: break-word;
+}
+
+.sidebar-identity {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+}
+
+.sidebar-identity small {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.sidebar-identity strong {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.sidebar-identity code {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.workspace-auth-strip {
+  margin-bottom: 18px;
+  padding: 14px 18px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.workspace-auth-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 13.5px;
+}
+
+.workspace-auth-meta span {
+  color: var(--text-secondary);
+}
+
+.role-card.is-locked {
+  background: var(--bg-canvas);
+  border-style: dashed;
+}
+
+.role-card.is-locked:hover {
+  border-color: var(--border-strong);
+}
+
+.role-access-tag {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-primary);
+}
+
+.role-lock-tag {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+@media (max-width: 640px) {
+  .access-gate-meta {
+    grid-template-columns: 1fr;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
