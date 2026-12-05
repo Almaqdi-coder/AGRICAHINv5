@@ -2,6 +2,7 @@ import { ethers } from 'ethers';
 import {
   connectLiveMetaMask,
   executeLiveContractTx,
+  extractReadableContractError,
   formatChainId,
   getChainTimestamp,
   getLiveRuntimeInfo,
@@ -10,6 +11,7 @@ import {
   probeChainConnection,
   saveMetadataRef,
   signAndSaveProducerPlan,
+  switchLiveMetaMaskAccount,
   toChainQty,
   uploadEvidenceFile
 } from './liveBridge.js';
@@ -857,6 +859,14 @@ export async function connectLiveWallet() {
   return res;
 }
 
+export async function switchLiveWallet() {
+  const res = await switchLiveMetaMaskAccount();
+  if (ledgerMode === 'live') {
+    await refreshLiveLedger();
+  }
+  return res;
+}
+
 export async function setLedgerMode(nextMode) {
   if (nextMode === 'live') {
     const ok = await probeChainConnection(getLiveRuntimeInfo().address || '');
@@ -915,17 +925,90 @@ export function resetLedger() {
   return state;
 }
 
-export function getActiveWallet(role) {
+const PREVIEW_SESSION_KEY = 'agrichain_preview_session_wallet';
+
+function getStoredPreviewWallet() {
+  try {
+    return typeof sessionStorage !== 'undefined' ? (sessionStorage.getItem(PREVIEW_SESSION_KEY) || '') : '';
+  } catch {
+    return '';
+  }
+}
+
+export function signInPreviewRole(address) {
+  const clean = String(address || '').trim();
+  const s = state.stakeholders.find((u) => u.address.toLowerCase() === clean.toLowerCase());
+  if (!s || !s.active) {
+    throw new Error('Select an active registered stakeholder account to sign in.');
+  }
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.setItem(PREVIEW_SESSION_KEY, s.address);
+    }
+  } catch {
+    // Ignore storage restriction
+  }
+  state.activeWallets[s.role] = s.address;
+  commitState();
+  return { address: s.address, roles: [s.role] };
+}
+
+export function signOutPreviewRole() {
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      sessionStorage.removeItem(PREVIEW_SESSION_KEY);
+    }
+  } catch {
+    // Ignore
+  }
+  notifyListeners();
+}
+
+export function getSessionIdentity() {
   if (ledgerMode === 'live') {
     const rt = getLiveRuntimeInfo();
-    if (rt.connectedAccount && rt.connectedRoles.includes(role)) {
-      return rt.connectedAccount;
-    }
+    const addr = rt.connectedAccount || '';
+    const s = addr ? getStakeholderByAddress(addr) : null;
+    return {
+      isLive: true,
+      authenticated: Boolean(addr),
+      address: addr,
+      roles: Array.isArray(rt.connectedRoles) ? rt.connectedRoles : [],
+      stakeholder: s
+    };
   }
-  return state.activeWallets[role] || '';
+  const addr = getStoredPreviewWallet();
+  const s = addr ? getStakeholderByAddress(addr) : null;
+  if (!s) {
+    return { isLive: false, authenticated: false, address: '', roles: [], stakeholder: null };
+  }
+  return {
+    isLive: false,
+    authenticated: true,
+    address: s.address,
+    roles: s.active ? [s.role] : [],
+    stakeholder: s
+  };
+}
+
+export function hasRoleAccess(role) {
+  const id = getSessionIdentity();
+  return id.authenticated && id.roles.includes(role);
+}
+
+export function getActiveWallet(role) {
+  const id = getSessionIdentity();
+  if (id.authenticated && id.roles.includes(role)) {
+    return id.address;
+  }
+  return '';
 }
 
 export function setActiveWallet(role, address) {
+  if (ledgerMode === 'preview') {
+    signInPreviewRole(address);
+    return;
+  }
   state.activeWallets[role] = address;
   commitState();
 }
@@ -1035,29 +1118,38 @@ export function planMatchesPackages(batch) {
 const CUSTOM_ERROR_MESSAGES = {
   AlreadyRegistered: 'This wallet address is already registered on-chain.',
   SelfCertification: 'Producers cannot review or certify their own batches.',
-  WrongAssignee: 'Connected MetaMask account is not the assigned account for this step.',
+  WrongAssignee: 'Your connected MetaMask wallet is not the assigned account for this step.',
   IncompleteReview: 'Confirm all compliance checks before approving.',
   NonCompliantInput: 'A linked agricultural input is not marked Compliant.',
   ReviewNotApproved: 'This batch must have an Approved inspection review first.',
   PackingIncomplete: 'Packager must seal the batch before issuing or releasing.',
+  PackingLocked: 'This batch or package operation is locked or already completed.',
   FacilityReceiptRequired: 'Packager must confirm facility receipt before sealing.',
   DuplicateSeal: 'One of those seal codes is already registered on-chain.',
   InvalidSeal: 'Seals must be 1-64 uppercase letters, numbers, or hyphens.',
+  InvalidReference: 'Metadata reference is missing or exceeds 200 bytes.',
   NotIndependent: 'Transporter, Retailer, and Packager must be independent wallets.',
   InvalidHarvest: 'Harvest date cannot be after the current blockchain block timestamp.',
   OnHold: 'This batch or package is currently on hold or cancelled.',
   InvalidQuantity: 'Entered quantity does not match the on-chain batch or package quantity.',
   PackageMismatch: 'Observed seal or quantity does not match the on-chain package record.',
+  RecordNotFound: 'Referenced on-chain record was not found.',
+  NotOwner: 'Only the producer who registered this batch can perform this action.',
+  MissingAssignment: 'Transporter and Retailer must be assigned before collection.',
+  InvalidCertificate: 'A valid active certificate is required for this step.',
+  NotIssuer: 'Only the certifier who issued this certificate can revoke it.',
+  AlreadyRevoked: 'This certificate has already been revoked.',
+  InvalidExpiry: 'Certificate expiry timestamp must be in the future.',
+  NotReviewAuthor: 'Only the certifier who submitted the approved review can issue this certificate.',
+  WrongCustody: 'Package custody stage does not allow this action.',
   AccessControlUnauthorizedAccount: 'Switch MetaMask to an account holding the required supply-chain role.'
 };
 
 function formatContractError(err) {
-  const raw = err?.shortMessage || err?.reason || err?.message || 'Transaction failed.';
+  const decoded = extractReadableContractError(err);
+  const raw = decoded?.message || err?.shortMessage || err?.reason || err?.message || 'Transaction failed.';
   for (const [key, msg] of Object.entries(CUSTOM_ERROR_MESSAGES)) {
     if (raw.includes(key)) return new Error(msg);
-  }
-  if (raw.includes('user rejected') || err?.code === 'ACTION_REJECTED') {
-    return new Error('Transaction signature cancelled in MetaMask.');
   }
   return new Error(raw);
 }
@@ -1527,9 +1619,13 @@ export async function receiveBatchAtFacility({ batchId, receivedQty }) {
 export async function sealPackagesForBatch({ batchId, rows, notes, custodyConfirmed }) {
   const batch = state.batches.find((b) => b.id === batchId);
   if (!batch) throw new Error('Batch not found.');
+  const version = getConnectionInfo().version || 5;
   if (batch.assurance === 1) {
     if (batch.review.status !== 'Approved') throw new Error('Certifier approval is required before sealing.');
     if (!batch.packing.received) throw new Error('Confirm facility receipt before sealing packages.');
+    if (version <= 3 && !getActiveCertificate(batch.id)) {
+      throw new Error('On V3 registries, the Certifier must issue the certificate before Controlled sealing.');
+    }
   } else {
     if (!getActiveCertificate(batch.id)) throw new Error('Standard batches require an active certificate before packaging.');
   }
@@ -1628,10 +1724,11 @@ export async function sealPackagesForBatch({ batchId, rows, notes, custodyConfir
 export async function issueCertificate({ batchId, certType, body, expiry, notes, evidenceName, evidenceFile }) {
   const batch = state.batches.find((b) => b.id === batchId);
   if (!batch) throw new Error('Batch not found.');
+  const version = getConnectionInfo().version || 5;
   if (batch.review.status !== 'Approved') {
     throw new Error('Approve the compliance inspection before issuing a certificate.');
   }
-  if (batch.assurance === 1 && !batch.packing.packed) {
+  if (version >= 4 && batch.assurance === 1 && !batch.packing.packed) {
     throw new Error('For Controlled assurance, the packager must seal the batch before the final certificate is issued.');
   }
   if (!planMatchesPackages(batch)) {
