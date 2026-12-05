@@ -267,6 +267,8 @@ export async function probeChainConnection(requestedAddress = '') {
         ]);
         if (Array.isArray(accounts) && accounts[0]) {
           await syncConnectedAccountRoles(accounts[0]);
+        } else {
+          await syncConnectedAccountRoles('');
         }
       } catch {
         // Ignore silent MetaMask probe failure
@@ -306,16 +308,151 @@ async function syncConnectedAccountRoles(address) {
   return found;
 }
 
+async function ensureLiveChainSelected() {
+  const hexChainId = '0x' + Number(runtime.chainId || 31337).toString(16);
+  const currentChain = await window.ethereum.request({ method: 'eth_chainId' }).catch(() => '');
+  if (currentChain && currentChain.toLowerCase() === hexChainId.toLowerCase()) return;
+  try {
+    await window.ethereum.request({
+      method: 'wallet_switchEthereumChain',
+      params: [{ chainId: hexChainId }]
+    });
+  } catch (switchErr) {
+    if (switchErr?.code === 4902) {
+      await window.ethereum.request({
+        method: 'wallet_addEthereumChain',
+        params: [{
+          chainId: hexChainId,
+          chainName: 'AgriChain Local',
+          rpcUrls: [runtime.rpcUrl || 'http://127.0.0.1:8545'],
+          nativeCurrency: { name: 'ETH', symbol: 'ETH', decimals: 18 }
+        }]
+      });
+    } else {
+      throw new Error(`Switch MetaMask to Chain ID ${runtime.chainId} (${runtime.rpcUrl}).`);
+    }
+  }
+}
+
+function collectErrorCandidates(err, depth = 0, seen = new Set(), out = { messages: [], hexData: [] }) {
+  if (!err || depth > 6) return out;
+  if (typeof err === 'string') {
+    if (/^0x[0-9a-fA-F]{8,}$/.test(err)) out.hexData.push(err);
+    else if (err.trim()) out.messages.push(err.trim());
+    return out;
+  }
+  if (typeof err !== 'object' || seen.has(err)) return out;
+  seen.add(err);
+
+  for (const key of ['data', 'raw', 'revertData']) {
+    const val = err[key];
+    if (typeof val === 'string' && /^0x[0-9a-fA-F]{8,}$/.test(val)) {
+      out.hexData.push(val);
+    } else if (val && typeof val === 'object') {
+      collectErrorCandidates(val, depth + 1, seen, out);
+    }
+  }
+  for (const key of ['reason', 'shortMessage', 'message']) {
+    if (typeof err[key] === 'string' && err[key].trim()) {
+      out.messages.push(err[key].trim());
+    }
+  }
+  for (const key of ['error', 'info', 'originalError', 'cause']) {
+    if (err[key]) collectErrorCandidates(err[key], depth + 1, seen, out);
+  }
+  return out;
+}
+
+export function extractReadableContractError(err) {
+  if (!err) return new Error('Transaction failed.');
+  if (
+    typeof err?.message === 'string' &&
+    /^(MetaMask wallet nonce mismatch|Contract rejected transaction:|Transaction signature cancelled)/i.test(err.message)
+  ) {
+    return err instanceof Error ? err : new Error(err.message);
+  }
+  if (err?.code === 4001 || err?.info?.error?.code === 4001 || err?.code === 'ACTION_REJECTED') {
+    return new Error('Transaction signature cancelled in MetaMask.');
+  }
+
+  const { messages, hexData } = collectErrorCandidates(err);
+
+  if (runtime.contract?.interface) {
+    for (const hex of hexData) {
+      try {
+        const parsed = runtime.contract.interface.parseError(hex);
+        if (parsed?.name) {
+          return new Error(`Contract rejected transaction: ${parsed.name}`);
+        }
+      } catch {
+        // Ignore unparsed hex payloads
+      }
+    }
+  }
+
+  const nonceMsg = messages.find((m) => /nonce/i.test(m) && !/coalesce/i.test(m));
+  if (nonceMsg) {
+    return new Error(
+      `MetaMask wallet nonce mismatch (${nonceMsg}). In MetaMask open Settings → Developer tools (or Advanced) → Delete activity and nonce data, then retry.`
+    );
+  }
+
+  const revertNameMatch = messages
+    .map((m) => m.match(/custom error ['"]?([A-Za-z0-9_]+)/))
+    .find(Boolean);
+  if (revertNameMatch?.[1]) {
+    return new Error(`Contract rejected transaction: ${revertNameMatch[1]}`);
+  }
+
+  const detailed = messages.find(
+    (m) =>
+      !/could not coalesce error/i.test(m) &&
+      !/internal json-rpc error/i.test(m) &&
+      !/missing revert data/i.test(m)
+  );
+  if (detailed) {
+    return new Error(detailed.length > 260 ? detailed.slice(0, 260) + '…' : detailed);
+  }
+
+  const fallback = err?.shortMessage || err?.message || 'Transaction failed.';
+  if (/could not coalesce error/i.test(fallback)) {
+    return new Error(
+      'MetaMask RPC transaction failed. Ensure your selected MetaMask account holds the required role, reset MetaMask nonce if stale (Settings → Developer tools → Delete activity and nonce data), and verify the local blockchain node is running.'
+    );
+  }
+  return new Error(fallback);
+}
+
 export async function connectLiveMetaMask() {
   if (typeof window === 'undefined' || !window.ethereum) {
     throw new Error('MetaMask browser extension not detected.');
   }
   const browserProvider = new ethers.BrowserProvider(window.ethereum);
   await browserProvider.send('eth_requestAccounts', []);
-  const net = await browserProvider.getNetwork();
-  if (Number(net.chainId) !== runtime.chainId) {
-    throw new Error(`Switch MetaMask to Chain ID ${runtime.chainId} (${runtime.rpcUrl}).`);
+  await ensureLiveChainSelected();
+  const signer = await browserProvider.getSigner();
+  const address = await signer.getAddress();
+  await syncConnectedAccountRoles(address);
+  return { address, roles: runtime.connectedRoles };
+}
+
+export async function switchLiveMetaMaskAccount() {
+  if (typeof window === 'undefined' || !window.ethereum) {
+    throw new Error('MetaMask browser extension not detected.');
   }
+  try {
+    await window.ethereum.request({
+      method: 'wallet_requestPermissions',
+      params: [{ eth_accounts: {} }]
+    });
+  } catch (err) {
+    if (err?.code === 4001) {
+      throw new Error('Account switch cancelled in MetaMask.');
+    }
+    await window.ethereum.request({ method: 'eth_requestAccounts' });
+  }
+  await ensureLiveChainSelected();
+  const browserProvider = new ethers.BrowserProvider(window.ethereum);
   const signer = await browserProvider.getSigner();
   const address = await signer.getAddress();
   await syncConnectedAccountRoles(address);
@@ -343,47 +480,67 @@ async function authorizeSharedIfNeeded(signer, address) {
 }
 
 export async function executeLiveContractTx(method, args, summaryText, reference = '') {
-  if (!runtime.ready || !runtime.activeConfig) {
+  if (!runtime.ready || !runtime.activeConfig || !runtime.contract || !runtime.provider) {
     throw new Error('Connect to the local blockchain node first.');
   }
   if (runtime.activeConfig.readOnly) {
-    throw new Error('This archived registry is read-only. Select the active V5 registry.');
+    throw new Error('This archived registry is read-only. Select the active registry.');
   }
   if (typeof window === 'undefined' || !window.ethereum) {
     throw new Error('Connect MetaMask to submit blockchain transactions.');
   }
 
-  const browserProvider = new ethers.BrowserProvider(window.ethereum);
-  await browserProvider.send('eth_requestAccounts', []);
-  const net = await browserProvider.getNetwork();
-  if (Number(net.chainId) !== runtime.chainId) {
-    throw new Error(`Switch MetaMask to Chain ID ${runtime.chainId}.`);
+  let signer;
+  let address;
+  try {
+    const browserProvider = new ethers.BrowserProvider(window.ethereum);
+    await browserProvider.send('eth_requestAccounts', []);
+    await ensureLiveChainSelected();
+    signer = await browserProvider.getSigner();
+    address = await signer.getAddress();
+    await authorizeSharedIfNeeded(signer, address);
+  } catch (err) {
+    throw extractReadableContractError(err);
   }
-  const signer = await browserProvider.getSigner();
-  const address = await signer.getAddress();
-  await authorizeSharedIfNeeded(signer, address);
 
-  const writeContract = new ethers.Contract(runtime.activeConfig.address, runtime.activeConfig.abi, signer);
-  const txResponse = await writeContract[method](...args);
-  const receipt = await txResponse.wait();
-  const block = await runtime.provider.getBlock(receipt.blockNumber);
-  const timestamp = new Date(Number(block.timestamp) * 1000).toISOString();
+  // Pre-flight simulation on the direct RPC provider so contract reverts yield exact custom errors
+  let overrides = {};
+  try {
+    await runtime.contract[method].staticCall(...args, { from: address });
+    const [est, expectedNonce] = await Promise.all([
+      runtime.contract[method].estimateGas(...args, { from: address }),
+      runtime.provider.getTransactionCount(address, 'latest')
+    ]);
+    overrides = { gasLimit: (est * 125n) / 100n, nonce: expectedNonce };
+  } catch (simErr) {
+    throw extractReadableContractError(simErr);
+  }
 
-  await syncConnectedAccountRoles(address);
+  try {
+    const writeContract = new ethers.Contract(runtime.activeConfig.address, runtime.activeConfig.abi, signer);
+    const txResponse = await writeContract[method](...args, overrides);
+    const receipt = await txResponse.wait();
+    const block = await runtime.provider.getBlock(receipt.blockNumber);
+    const timestamp = new Date(Number(block.timestamp) * 1000).toISOString();
 
-  return {
-    txHash: receipt.hash,
-    blockNumber: Number(receipt.blockNumber),
-    from: address,
-    to: runtime.activeConfig.address,
-    gasUsed: String(receipt.gasUsed ?? '0'),
-    timestamp,
-    eventName: method,
-    reference,
-    summary: summaryText,
-    args,
-    logs: receipt.logs
-  };
+    await syncConnectedAccountRoles(address);
+
+    return {
+      txHash: receipt.hash,
+      blockNumber: Number(receipt.blockNumber),
+      from: address,
+      to: runtime.activeConfig.address,
+      gasUsed: String(receipt.gasUsed ?? '0'),
+      timestamp,
+      eventName: method,
+      reference,
+      summary: summaryText,
+      args,
+      logs: receipt.logs
+    };
+  } catch (txErr) {
+    throw extractReadableContractError(txErr);
+  }
 }
 
 export async function getChainTimestamp() {
