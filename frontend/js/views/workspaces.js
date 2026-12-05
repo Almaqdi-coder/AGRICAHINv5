@@ -8,19 +8,23 @@ import {
   getConnectionInfo,
   getLedgerState,
   getPackageCustodyLabel,
+  getSessionIdentity,
   getStakeholderByAddress,
   getStakeholdersByRole,
-  isWalletAuthorized,
+  hasRoleAccess,
   recordInput,
   refreshLiveLedger,
   registerBatch,
   registerStakeholder,
+  releasePackedBatch,
   reportPackageDiscrepancy,
   resetLedger,
   sealPackagesForBatch,
   selectLiveRegistry,
-  setActiveWallet,
   setLedgerMode,
+  signInPreviewRole,
+  signOutPreviewRole,
+  switchLiveWallet,
   toggleStakeholderRole
 } from '../ledger.js';
 import {
@@ -334,6 +338,10 @@ function renderAdminWorkspace(host, tab, { rerender }) {
 function renderSupplierWorkspace(host, tab, { rerender }) {
   const state = getLedgerState();
   const actor = getActiveWallet('supplier');
+  if (!actor) {
+    host.innerHTML = '';
+    return;
+  }
   const myInputs = state.inputs.filter(
     (i) => i.supplierWallet.toLowerCase() === actor.toLowerCase()
   );
@@ -533,6 +541,10 @@ const DRAFT_KEY_PREFIX = 'agrichain_batch_draft_';
 function renderProducerWorkspace(host, tab, { rerender, setTab, navigate }) {
   const state = getLedgerState();
   const actor = getActiveWallet('farmer');
+  if (!actor) {
+    host.innerHTML = '';
+    return;
+  }
   const myBatches = state.batches.filter(
     (b) => b.farmerWallet.toLowerCase() === actor.toLowerCase()
   );
@@ -998,7 +1010,10 @@ function renderProducerWorkspace(host, tab, { rerender, setTab, navigate }) {
 
   // Default: My Batches, Standard Packaging, & Logistics Assignment
   const standardReadyToPack = myBatches.filter(
-    (b) => b.assurance === 0 && !b.packing.packed && Boolean(getActiveCertificate(b.id))
+    (b) => b.assurance === 0 && !b.packing.packed && !b.packing.cancelled && Boolean(getActiveCertificate(b.id))
+  );
+  const standardReadyToRelease = myBatches.filter(
+    (b) => b.assurance === 0 && b.packing.packed && !b.packing.released && !b.packing.cancelled && Boolean(getActiveCertificate(b.id))
   );
   const unassignedPackages = myPackages.filter(
     (p) => !p.transporterWallet && !p.cancelled && !p.onHold
@@ -1084,6 +1099,33 @@ function renderProducerWorkspace(host, tab, { rerender, setTab, navigate }) {
       </div>
     ` : ''}
 
+    ${standardReadyToRelease.length ? `
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <span class="kicker">Standard Assurance · Dispatch Release</span>
+            <h2>Release Sealed Standard Batch</h2>
+            <p>Confirm dispatch release so your assigned transporter can collect the sealed packages.</p>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Batch</th><th>Product</th><th style="text-align:right">Qty</th><th>Action</th></tr></thead>
+            <tbody>
+              ${standardReadyToRelease.map((b) => `
+                <tr>
+                  <td class="mono"><strong>${escapeHtml(b.id)}</strong></td>
+                  <td>${escapeHtml(b.name)}</td>
+                  <td class="num-cell">${escapeHtml(formatQuantity(b.quantity, b.unit))}</td>
+                  <td><button type="button" class="btn btn-primary btn-sm" data-std-release="${escapeHtml(b.id)}">Release for Pickup</button></td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    ` : ''}
+
     <div class="panel">
       <div class="panel-header">
         <div>
@@ -1162,12 +1204,15 @@ function renderProducerWorkspace(host, tab, { rerender, setTab, navigate }) {
       const btn = stdForm.querySelector('button[type="submit"]');
       btn.disabled = true;
       try {
-        const tx = await sealPackagesForBatch({
+        let tx = await sealPackagesForBatch({
           batchId: b.id,
           rows: [{ quantity: b.quantity, seal: host.querySelector('#fp-std-seal').value }],
           notes: host.querySelector('#fp-std-notes').value,
           custodyConfirmed: true
         });
+        if (getConnectionInfo().isLive) {
+          tx = await releasePackedBatch(b.id);
+        }
         txDialog('Standard Batch Sealed & Released', tx);
         rerender();
       } catch (err) {
@@ -1177,6 +1222,21 @@ function renderProducerWorkspace(host, tab, { rerender, setTab, navigate }) {
       }
     };
   }
+
+  host.querySelectorAll('[data-std-release]').forEach((btn) => {
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        const tx = await releasePackedBatch(btn.dataset.stdRelease);
+        txDialog(`Released ${btn.dataset.stdRelease}`, tx);
+        rerender();
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  });
 
   const asgForm = host.querySelector('#fp-assign-form');
   if (asgForm) {
@@ -1249,15 +1309,165 @@ export function renderWorkspaceView(container, navigate, role = 'farmer') {
   const tabs = ROLE_TABS[validRole];
   let activeTab = tabs[0].id;
 
+  const renderAccessGate = (conn, identity, meta) => {
+    const activeRoleAccounts = getStakeholdersByRole(validRole, true);
+    const heldRoleButtons = identity.roles
+      .filter((r) => ROLE_META[r] && r !== validRole)
+      .map((r) => `<button type="button" class="btn btn-secondary" data-gate-role="${escapeHtml(r)}">Open ${escapeHtml(ROLE_META[r].label)} Workspace</button>`)
+      .join('');
+
+    let kicker = 'Role Access Control';
+    let title = `${meta.label} Workspace Locked`;
+    let summary = '';
+    let bodyHtml = '';
+    let actionsHtml = '';
+
+    if (conn.isLive) {
+      if (!identity.authenticated) {
+        kicker = 'Wallet Authentication Required';
+        title = `Connect Wallet for ${meta.label}`;
+        summary = `Only wallets granted the active ${meta.label} role on-chain can access this workspace or view its operational records.`;
+        actionsHtml = `
+          <button type="button" class="btn btn-primary" id="gate-connect-mm">Connect MetaMask</button>
+          <button type="button" class="btn btn-secondary" id="gate-home">Return Home</button>
+        `;
+      } else {
+        kicker = 'Access Denied \u00b7 Unauthorized Role';
+        title = `${meta.label} Workspace Restricted`;
+        const heldLabels = identity.roles.map((r) => ROLE_META[r]?.label || r).join(', ') || 'None (Unregistered or Deactivated)';
+        summary = `Your connected wallet does not hold the active ${meta.label} role on the deployed contract.`;
+        bodyHtml = `
+          <div class="access-gate-meta">
+            <div><span>Connected Wallet</span><code class="mono">${escapeHtml(shortHash(identity.address, 10, 8))}</code></div>
+            <div><span>Registered Name</span><strong>${escapeHtml(identity.stakeholder?.name || 'Unregistered Wallet')}</strong></div>
+            <div><span>On-Chain Roles</span><strong>${escapeHtml(heldLabels)}</strong></div>
+            <div><span>Required Role</span><strong>${escapeHtml(meta.label)}</strong></div>
+          </div>
+        `;
+        actionsHtml = `
+          ${heldRoleButtons}
+          <button type="button" class="btn btn-primary" id="gate-switch-mm">Switch MetaMask Account</button>
+          <button type="button" class="btn btn-ghost" id="gate-home">Return Home</button>
+        `;
+      }
+    } else {
+      if (!identity.authenticated) {
+        kicker = 'Preview Session Sign-In';
+        title = `Sign In to ${meta.label} Workspace`;
+        summary = `Role isolation is active. Sign in with an active ${meta.label} stakeholder account to access this workspace and its scoped records.`;
+        bodyHtml = activeRoleAccounts.length ? `
+          <div class="form-field" style="max-width:440px;margin-top:8px">
+            <label for="gate-preview-select">Authorized ${escapeHtml(meta.label)} Account</label>
+            <select id="gate-preview-select">
+              ${activeRoleAccounts.map((acc) => `<option value="${escapeHtml(acc.address)}">${escapeHtml(acc.name)} (${escapeHtml(shortHash(acc.address, 6, 4))})</option>`).join('')}
+            </select>
+          </div>
+        ` : `
+          <div class="notice-banner is-error">
+            <span>No active ${escapeHtml(meta.label)} account is currently enabled. An Administrator must reactivate this role first.</span>
+          </div>
+        `;
+        actionsHtml = `
+          ${activeRoleAccounts.length ? `<button type="button" class="btn btn-primary" id="gate-preview-signin">Sign In as ${escapeHtml(meta.label)}</button>` : ''}
+          <button type="button" class="btn btn-secondary" id="gate-retry-live">Connect Live Chain</button>
+          <button type="button" class="btn btn-ghost" id="gate-home">Return Home</button>
+        `;
+      } else {
+        kicker = 'Access Denied \u00b7 Unauthorized Role';
+        title = `${meta.label} Workspace Restricted`;
+        const heldLabels = identity.roles.map((r) => ROLE_META[r]?.label || r).join(', ') || 'Deactivated Account';
+        summary = `Your current session cannot access ${meta.label} pages or operational records. Each stakeholder role is strictly isolated.`;
+        bodyHtml = `
+          <div class="access-gate-meta">
+            <div><span>Signed-In Account</span><strong>${escapeHtml(identity.stakeholder?.name || shortHash(identity.address, 8, 6))}</strong></div>
+            <div><span>Wallet</span><code class="mono">${escapeHtml(shortHash(identity.address, 10, 8))}</code></div>
+            <div><span>Authorized Role</span><strong>${escapeHtml(heldLabels)}</strong></div>
+            <div><span>Requested Workspace</span><strong>${escapeHtml(meta.label)}</strong></div>
+          </div>
+        `;
+        actionsHtml = `
+          ${heldRoleButtons}
+          <button type="button" class="btn btn-primary" id="gate-preview-signout">Sign Out to Switch Role</button>
+          <button type="button" class="btn btn-ghost" id="gate-home">Return Home</button>
+        `;
+      }
+    }
+
+    container.innerHTML = `
+      <section class="access-gate-panel">
+        <div class="access-gate-card">
+          <span class="kicker">${escapeHtml(kicker)}</span>
+          <h1>${escapeHtml(title)}</h1>
+          <p>${escapeHtml(summary)}</p>
+          ${bodyHtml}
+          <div class="form-actions">${actionsHtml}</div>
+        </div>
+      </section>
+    `;
+
+    container.querySelector('#gate-home')?.addEventListener('click', () => navigate('home'));
+    container.querySelectorAll('[data-gate-role]').forEach((btn) => {
+      btn.addEventListener('click', () => navigate(`workspace/${btn.dataset.gateRole}`));
+    });
+    container.querySelector('#gate-connect-mm')?.addEventListener('click', async () => {
+      try {
+        const res = await connectLiveWallet();
+        showToast(`Connected ${shortHash(res.address, 6, 4)}${res.roles.length ? ` (${res.roles.join(', ')})` : ''}`);
+        renderShell();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    container.querySelector('#gate-switch-mm')?.addEventListener('click', async () => {
+      try {
+        const res = await switchLiveWallet();
+        showToast(`Switched to ${shortHash(res.address, 6, 4)}${res.roles.length ? ` (${res.roles.join(', ')})` : ''}`);
+        renderShell();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    container.querySelector('#gate-preview-signin')?.addEventListener('click', () => {
+      try {
+        const selectedAddr = container.querySelector('#gate-preview-select')?.value;
+        signInPreviewRole(selectedAddr);
+        showToast(`Signed in to ${meta.label} workspace.`);
+        renderShell();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    container.querySelector('#gate-preview-signout')?.addEventListener('click', () => {
+      signOutPreviewRole();
+      showToast('Signed out of workspace session.');
+      renderShell();
+    });
+    container.querySelector('#gate-retry-live')?.addEventListener('click', async () => {
+      try {
+        const info = await setLedgerMode('live');
+        showToast(`Connected to Live Chain ${info.chainId}`);
+        renderShell();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  };
+
   const renderShell = () => {
     const state = getLedgerState();
     const conn = getConnectionInfo();
     const meta = ROLE_META[validRole];
+    const identity = getSessionIdentity();
+    const authorized = hasRoleAccess(validRole);
+
+    if (!authorized) {
+      renderAccessGate(conn, identity, meta);
+      return;
+    }
+
     const activeAddr = getActiveWallet(validRole);
-    const activeUser = getStakeholderByAddress(activeAddr);
-    const authorized = isWalletAuthorized(validRole, activeAddr);
-    const roleAccounts = getStakeholdersByRole(validRole, false);
-    const walletHasRole = conn.isLive && conn.connectedAccount && conn.connectedRoles.includes(validRole);
+    const activeUser = identity.stakeholder || getStakeholderByAddress(activeAddr);
+    const switchableRoles = identity.roles.filter((r) => Boolean(ROLE_META[r]));
 
     container.innerHTML = `
       <div class="workspace-layout">
@@ -1276,14 +1486,11 @@ export function renderWorkspaceView(container, navigate, role = 'farmer') {
           </nav>
 
           <div class="sidebar-wallet-box">
-            <label for="ws-wallet-select">${conn.isLive ? 'Inspect Role Account' : 'Active Role Account'}</label>
-            <select id="ws-wallet-select">
-              ${roleAccounts.map((acc) => `
-                <option value="${escapeHtml(acc.address)}" ${acc.address.toLowerCase() === activeAddr.toLowerCase() ? 'selected' : ''}>
-                  ${escapeHtml(acc.name)} ${acc.active ? '' : '(Inactive)'}
-                </option>
-              `).join('')}
-            </select>
+            <div class="sidebar-identity">
+              <small>Authenticated Account</small>
+              <strong>${escapeHtml(activeUser?.name || shortHash(activeAddr, 8, 6))}</strong>
+              <code class="mono">${escapeHtml(shortHash(activeAddr, 8, 6))}</code>
+            </div>
             ${conn.isLive && conn.configs?.length > 1 ? `
               <label for="ws-registry-select" style="margin-top:8px">Registry Version</label>
               <select id="ws-registry-select">
@@ -1294,12 +1501,14 @@ export function renderWorkspaceView(container, navigate, role = 'farmer') {
                 `).join('')}
               </select>
             ` : ''}
-            <label for="ws-role-switch" style="margin-top:8px">Switch Workspace</label>
-            <select id="ws-role-switch">
-              ${Object.entries(ROLE_META).map(([key, info]) => `
-                <option value="${key}" ${key === validRole ? 'selected' : ''}>${escapeHtml(info.label)}</option>
-              `).join('')}
-            </select>
+            ${switchableRoles.length > 1 ? `
+              <label for="ws-role-switch" style="margin-top:8px">Authorized Workspaces</label>
+              <select id="ws-role-switch">
+                ${switchableRoles.map((key) => `
+                  <option value="${key}" ${key === validRole ? 'selected' : ''}>${escapeHtml(ROLE_META[key].label)}</option>
+                `).join('')}
+              </select>
+            ` : ''}
           </div>
         </aside>
 
@@ -1307,28 +1516,25 @@ export function renderWorkspaceView(container, navigate, role = 'farmer') {
           <div class="workspace-session-bar">
             <div class="workspace-session-info">
               <div class="meta-line">
-                <strong>${escapeHtml(activeUser?.name || (activeAddr ? shortHash(activeAddr, 8, 6) : 'No Account Selected'))}</strong>
+                <strong>${escapeHtml(activeUser?.name || shortHash(activeAddr, 8, 6))}</strong>
                 <span aria-hidden="true">\u00b7</span>
-                <code class="mono">${escapeHtml(activeAddr ? shortHash(activeAddr, 8, 6) : '0x0000...')}</code>
+                <code class="mono">${escapeHtml(shortHash(activeAddr, 8, 6))}</code>
                 <span aria-hidden="true">\u00b7</span>
-                <span class="status-label ${authorized ? 'is-valid' : 'is-error'}">
-                  ${authorized ? '\u2713 Authorized' : '\u2715 Inactive Role'}
-                </span>
+                <span class="status-label is-valid">\u2713 Verified ${escapeHtml(meta.label)}</span>
               </div>
               <span style="font-size:12.5px;color:var(--text-muted)">
                 ${conn.isLive
-                  ? `Live Chain ${conn.chainId} (${shortHash(conn.address, 6, 4)}) · Block #${state.blockHeight} · ${conn.storageInfo?.configured ? 'Pinata IPFS Ready' : 'Local Metadata Ref'}${conn.readOnly ? ' · Read-Only Archive' : ''}`
-                  : `AgriChainRegistry v5 · Block #${state.blockHeight} · Preview Ledger (Hardhat node offline)`}
+                  ? `Live Chain ${conn.chainId} (${shortHash(conn.address, 6, 4)}) \u00b7 v${conn.version || 5} \u00b7 Block #${state.blockHeight} \u00b7 ${conn.storageInfo?.configured ? 'Pinata IPFS Ready' : 'Local Metadata Ref'}${conn.readOnly ? ' \u00b7 Read-Only Archive' : ''}`
+                  : `AgriChainRegistry v${conn.version || 5} \u00b7 Block #${state.blockHeight} \u00b7 Preview Ledger (${escapeHtml(conn.error || 'Hardhat node offline')})`}
               </span>
             </div>
 
             <div class="workspace-session-actions">
               ${conn.isLive ? `
-                <button type="button" class="btn btn-primary btn-sm" id="ws-connect-metamask">
-                  ${conn.connectedAccount ? `MetaMask: ${shortHash(conn.connectedAccount, 6, 4)}` : 'Connect MetaMask'}
-                </button>
+                <button type="button" class="btn btn-primary btn-sm" id="ws-switch-metamask">Switch Account</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="ws-refresh-chain">Refresh Chain</button>
               ` : `
+                <button type="button" class="btn btn-secondary btn-sm" id="ws-signout-preview">Sign Out</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="ws-retry-live">Connect Live Chain</button>
               `}
               <button type="button" class="btn btn-secondary btn-sm" id="ws-quick-guide">Quick Guide</button>
@@ -1345,22 +1551,6 @@ export function renderWorkspaceView(container, navigate, role = 'farmer') {
             </div>
           </div>
 
-          ${conn.isLive && !walletHasRole ? `
-            <div class="notice-banner is-warn">
-              <span>${conn.connectedAccount
-                ? `Connected MetaMask account (${shortHash(conn.connectedAccount, 6, 4)}) does not hold the active ${escapeHtml(meta.label)} role. Switch accounts in MetaMask to submit ${escapeHtml(meta.label)} transactions.`
-                : `Connect MetaMask with an authorized ${escapeHtml(meta.label)} wallet to submit live blockchain transactions.`}</span>
-              <button type="button" class="btn btn-secondary btn-sm" id="ws-banner-connect">${conn.connectedAccount ? 'Re-check MetaMask' : 'Connect MetaMask'}</button>
-            </div>
-          ` : ''}
-
-          ${!authorized ? `
-            <div class="notice-banner is-error">
-              <span>This account\u2019s ${escapeHtml(meta.label)} role is currently deactivated or unregistered. Reactivate it in Administrator or switch to an active account.</span>
-              <button type="button" class="btn btn-secondary btn-sm" id="ws-goto-admin">Open Administrator</button>
-            </div>
-          ` : ''}
-
           <div id="ws-content-host" style="display:flex;flex-direction:column;gap:24px"></div>
         </div>
       </div>
@@ -1372,11 +1562,6 @@ export function renderWorkspaceView(container, navigate, role = 'farmer') {
         renderShell();
       };
     });
-
-    container.querySelector('#ws-wallet-select').onchange = (e) => {
-      setActiveWallet(validRole, e.target.value);
-      renderShell();
-    };
 
     const regSel = container.querySelector('#ws-registry-select');
     if (regSel) {
@@ -1391,23 +1576,34 @@ export function renderWorkspaceView(container, navigate, role = 'farmer') {
       };
     }
 
-    container.querySelector('#ws-role-switch').onchange = (e) => {
-      navigate(`workspace/${e.target.value}`);
-    };
+    const roleSwitch = container.querySelector('#ws-role-switch');
+    if (roleSwitch) {
+      roleSwitch.onchange = (e) => {
+        navigate(`workspace/${e.target.value}`);
+      };
+    }
 
-    const connectBtn = container.querySelector('#ws-connect-metamask');
-    const bannerConnect = container.querySelector('#ws-banner-connect');
-    const handleConnectWallet = async () => {
-      try {
-        const res = await connectLiveWallet();
-        showToast(`Connected ${shortHash(res.address, 6, 4)}${res.roles.length ? ` (${res.roles.join(', ')})` : ''}`);
+    const switchBtn = container.querySelector('#ws-switch-metamask');
+    if (switchBtn) {
+      switchBtn.onclick = async () => {
+        try {
+          const res = await switchLiveWallet();
+          showToast(`Switched to ${shortHash(res.address, 6, 4)}${res.roles.length ? ` (${res.roles.join(', ')})` : ''}`);
+          renderShell();
+        } catch (err) {
+          showToast(err.message);
+        }
+      };
+    }
+
+    const signOutBtn = container.querySelector('#ws-signout-preview');
+    if (signOutBtn) {
+      signOutBtn.onclick = () => {
+        signOutPreviewRole();
+        showToast('Signed out of workspace session.');
         renderShell();
-      } catch (err) {
-        showToast(err.message);
-      }
-    };
-    if (connectBtn) connectBtn.onclick = handleConnectWallet;
-    if (bannerConnect) bannerConnect.onclick = handleConnectWallet;
+      };
+    }
 
     const refreshBtn = container.querySelector('#ws-refresh-chain');
     if (refreshBtn) {
@@ -1475,9 +1671,6 @@ export function renderWorkspaceView(container, navigate, role = 'farmer') {
         `
       });
     };
-
-    const gotoAdmin = container.querySelector('#ws-goto-admin');
-    if (gotoAdmin) gotoAdmin.onclick = () => navigate('workspace/admin');
 
     const host = container.querySelector('#ws-content-host');
     const ctx = {
