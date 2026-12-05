@@ -1,5 +1,13 @@
 import { ASSETS, PRODUCE_PROFILES } from '../assets.js';
-import { escapeHtml, openDialog, showToast } from '../utils.js';
+import {
+  ROLE_META,
+  connectLiveWallet,
+  getConnectionInfo,
+  getSessionIdentity,
+  signOutPreviewRole,
+  switchLiveWallet
+} from '../ledger.js';
+import { escapeHtml, openDialog, shortHash, showToast } from '../utils.js';
 
 const JOURNEY_ROUTES = {
   controlled: [
@@ -192,6 +200,9 @@ export function openQrScannerModal(onDecoded) {
 export function renderHomeView(container, navigate) {
   let activeRoute = 'controlled';
   let activeStepIndex = 0;
+  const conn = getConnectionInfo();
+  const identity = getSessionIdentity();
+  const heldRoleLabels = identity.roles.map((r) => ROLE_META[r]?.label || r).join(', ');
 
   container.innerHTML = `
     <section class="hero-section">
@@ -343,21 +354,50 @@ export function renderHomeView(container, navigate) {
             <h2>Participate according to your authorized role.</h2>
           </div>
           <p>
-            Select a supply-chain workspace below. Each workspace switches to an authorized stakeholder account so you can inspect live queues and test every transaction end to end.
+            Workspaces enforce strict role isolation. Connect your registered MetaMask wallet in live mode—or sign in with an authorized account in preview mode—to access your scoped queue.
           </p>
         </div>
 
+        <div class="workspace-auth-strip">
+          <div class="workspace-auth-meta">
+            ${conn.isLive ? (
+              identity.authenticated
+                ? `<strong>Wallet Connected: <code class="mono">${escapeHtml(shortHash(identity.address, 8, 6))}</code></strong><span>Authorized roles: ${escapeHtml(heldRoleLabels || 'None (Unregistered or Deactivated)')}</span>`
+                : `<strong>Live Chain ${conn.chainId} (${escapeHtml(shortHash(conn.address, 6, 4))})</strong><span>Connect your MetaMask wallet to unlock your assigned workspace.</span>`
+            ) : (
+              identity.authenticated
+                ? `<strong>Preview Session: ${escapeHtml(identity.stakeholder?.name || shortHash(identity.address, 8, 6))}</strong><span>Authorized role: ${escapeHtml(heldRoleLabels || 'Inactive')}</span>`
+                : '<strong>Preview Ledger · No Active Session</strong><span>Select any role below to sign in with an authorized account.</span>'
+            )}
+          </div>
+          <div class="workspace-auth-actions">
+            ${conn.isLive
+              ? `<button type="button" class="btn btn-secondary btn-sm" id="home-wallet-btn">${identity.authenticated ? 'Switch Account' : 'Connect MetaMask'}</button>`
+              : (identity.authenticated ? '<button type="button" class="btn btn-secondary btn-sm" id="home-signout-btn">Sign Out</button>' : '')}
+          </div>
+        </div>
+
         <div class="role-grid">
-          ${WORKSPACE_DIRECTORY.map((w) => `
-            <button type="button" class="role-card" data-open-route="${w.route}">
-              <div class="role-card-head">
-                <span class="role-card-code">${w.code}</span>
-                <span aria-hidden="true" style="color:var(--text-muted)">\u2192</span>
-              </div>
-              <h3>${escapeHtml(w.title)}</h3>
-              <p>${escapeHtml(w.desc)}</p>
-            </button>
-          `).join('')}
+          ${WORKSPACE_DIRECTORY.map((w) => {
+            const isPublic = w.route === 'verify';
+            const roleKey = w.route.startsWith('workspace/') ? w.route.slice('workspace/'.length) : '';
+            const hasAccess = isPublic || (identity.authenticated && identity.roles.includes(roleKey));
+            const statusText = isPublic
+              ? 'Public Access \u2192'
+              : hasAccess
+                ? 'Authorized \u2192'
+                : (conn.isLive ? 'Locked \u00b7 Role Required' : 'Locked \u00b7 Sign In');
+            return `
+              <button type="button" class="role-card ${hasAccess ? '' : 'is-locked'}" data-open-route="${w.route}">
+                <div class="role-card-head">
+                  <span class="role-card-code">${w.code}</span>
+                  <span class="${hasAccess ? 'role-access-tag' : 'role-lock-tag'}">${escapeHtml(statusText)}</span>
+                </div>
+                <h3>${escapeHtml(w.title)}</h3>
+                <p>${escapeHtml(w.desc)}</p>
+              </button>
+            `;
+          }).join('')}
         </div>
       </div>
     </section>
@@ -429,6 +469,28 @@ export function renderHomeView(container, navigate) {
   container.querySelectorAll('[data-open-route]').forEach((btn) => {
     btn.onclick = () => navigate(btn.dataset.openRoute);
   });
+
+  const walletBtn = container.querySelector('#home-wallet-btn');
+  if (walletBtn) {
+    walletBtn.onclick = async () => {
+      try {
+        const res = identity.authenticated ? await switchLiveWallet() : await connectLiveWallet();
+        showToast(`Connected ${shortHash(res.address, 6, 4)}${res.roles.length ? ` (${res.roles.join(', ')})` : ''}`);
+        renderHomeView(container, navigate);
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+  }
+
+  const signOutBtn = container.querySelector('#home-signout-btn');
+  if (signOutBtn) {
+    signOutBtn.onclick = () => {
+      signOutPreviewRole();
+      showToast('Signed out of workspace session.');
+      renderHomeView(container, navigate);
+    };
+  }
 
   return () => {};
 }
