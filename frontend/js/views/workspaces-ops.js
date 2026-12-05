@@ -4,6 +4,7 @@ import {
   getActiveCertificate,
   getActiveWallet,
   getBatchPackages,
+  getConnectionInfo,
   getLedgerState,
   getPackageCustodyLabel,
   getStakeholderByAddress,
@@ -102,11 +103,22 @@ export function openQrLabelDialog(pkg, batch, navigate) {
 export function renderCertifierWorkspace(host, tab, { rerender, navigate }) {
   const state = getLedgerState();
   const actor = getActiveWallet('certifier');
+  if (!actor) {
+    host.innerHTML = '';
+    return;
+  }
+  const actorLc = actor.toLowerCase();
+  const version = getConnectionInfo().version || 5;
   const myBatches = state.batches.filter(
-    (b) => b.certifierWallet.toLowerCase() === actor.toLowerCase()
+    (b) =>
+      b.farmerWallet.toLowerCase() !== actorLc &&
+      (b.certifierWallet.toLowerCase() === actorLc ||
+        (!b.certifierWallet && (!b.review?.certifierWallet || b.review.certifierWallet.toLowerCase() === actorLc)))
   );
   const myCerts = state.certs.filter(
-    (c) => myBatches.some((b) => b.id === c.batchId)
+    (c) =>
+      myBatches.some((b) => b.id === c.batchId) ||
+      (c.issuedBy && c.issuedBy.toLowerCase() === actorLc)
   );
   const heldPackages = state.packages.filter(
     (p) => p.onHold && !p.cancelled && myBatches.some((b) => b.id === p.batchId)
@@ -186,7 +198,7 @@ export function renderCertifierWorkspace(host, tab, { rerender, navigate }) {
   const reviewable = myBatches.filter((b) => !b.packing.cancelled);
   const packagers = getStakeholdersByRole('packager', true);
   const certifiable = myBatches.filter(
-    (b) => b.review.status === 'Approved' && !getActiveCertificate(b.id) && (b.assurance === 0 || b.packing.packed)
+    (b) => b.review.status === 'Approved' && !getActiveCertificate(b.id) && (version <= 3 || b.assurance === 0 || b.packing.packed)
   );
 
   host.innerHTML = `
@@ -200,9 +212,9 @@ export function renderCertifierWorkspace(host, tab, { rerender, navigate }) {
     <div class="panel">
       <div class="panel-header">
         <div>
-          <span class="kicker">Step 01 · Compliance Inspection</span>
+          <span class="kicker">Step 01 \u00b7 Compliance Inspection</span>
           <h2>Review Batch Compliance</h2>
-          <p>For Controlled batches, preliminary approval allows the packhouse to receive and seal goods before final certification.</p>
+          <p>For Controlled batches, preliminary approval assigns the packhouse so facility receipt and sealing can proceed.</p>
         </div>
       </div>
       <form id="cert-review-form">
@@ -244,9 +256,11 @@ export function renderCertifierWorkspace(host, tab, { rerender, navigate }) {
     <div class="panel">
       <div class="panel-header">
         <div>
-          <span class="kicker">Step 02 · Final Digital Certificate</span>
+          <span class="kicker">Step 02 \u00b7 Final Digital Certificate</span>
           <h2>Issue Certificate</h2>
-          <p>Controlled batches require Packager sealing before certification. Standard batches can be certified immediately after approval.</p>
+          <p>${version <= 3
+            ? 'Approved batches (Controlled & Standard) can be certified immediately after compliance inspection so sealing can proceed.'
+            : 'Controlled batches require Packager sealing before certification. Standard batches can be certified immediately after approval.'}</p>
         </div>
       </div>
       <form id="cert-issue-form">
@@ -453,13 +467,28 @@ export function renderCertifierWorkspace(host, tab, { rerender, navigate }) {
 export function renderPackagerWorkspace(host, tab, { rerender }) {
   const state = getLedgerState();
   const actor = getActiveWallet('packager');
-  const controlledBatches = state.batches.filter((b) => b.assurance === 1 && !b.packing.cancelled);
+  if (!actor) {
+    host.innerHTML = '';
+    return;
+  }
+  const actorLc = actor.toLowerCase();
+  const version = getConnectionInfo().version || 5;
+  const controlledBatches = state.batches.filter(
+    (b) =>
+      b.assurance === 1 &&
+      !b.packing.cancelled &&
+      (!b.packagerWallet || b.packagerWallet.toLowerCase() === actorLc)
+  );
 
   const toReceive = controlledBatches.filter(
     (b) => b.review.status === 'Approved' && !b.packing.received
   );
   const toSeal = controlledBatches.filter(
-    (b) => b.review.status === 'Approved' && b.packing.received && !b.packing.packed
+    (b) =>
+      b.review.status === 'Approved' &&
+      b.packing.received &&
+      !b.packing.packed &&
+      (version >= 4 || Boolean(getActiveCertificate(b.id)))
   );
   const toRelease = controlledBatches.filter(
     (b) => b.packing.packed && !b.packing.released && Boolean(getActiveCertificate(b.id))
@@ -504,9 +533,11 @@ export function renderPackagerWorkspace(host, tab, { rerender }) {
     <div class="panel">
       <div class="panel-header">
         <div>
-          <span class="kicker">Step 02 · Serialized Sealing</span>
+          <span class="kicker">Step 02 \u00b7 Serialized Sealing</span>
           <h2>Seal &amp; Package Controlled Batch</h2>
-          <p>Package quantities load from the producer\u2019s packaging plan. Assign a unique alphanumeric seal to each unit.</p>
+          <p>${version <= 3
+            ? 'Registry V3 requires an active digital certificate from the Certifier before serialized sealing. Select an eligible received batch below.'
+            : 'Package quantities load from the producer\u2019s packaging plan. Assign a unique alphanumeric seal to each unit.'}</p>
         </div>
       </div>
       <form id="pk-seal-form">
@@ -697,6 +728,10 @@ export function renderPackagerWorkspace(host, tab, { rerender }) {
 export function renderTransporterWorkspace(host, tab, { rerender }) {
   const state = getLedgerState();
   const actor = getActiveWallet('transporter');
+  if (!actor) {
+    host.innerHTML = '';
+    return;
+  }
   const myPackages = state.packages.filter(
     (p) => p.transporterWallet.toLowerCase() === actor.toLowerCase()
   );
@@ -906,6 +941,10 @@ export function renderTransporterWorkspace(host, tab, { rerender }) {
 export function renderRetailerWorkspace(host, tab, { rerender, navigate }) {
   const state = getLedgerState();
   const actor = getActiveWallet('retailer');
+  if (!actor) {
+    host.innerHTML = '';
+    return;
+  }
   const myPackages = state.packages.filter(
     (p) => p.retailerWallet.toLowerCase() === actor.toLowerCase()
   );
