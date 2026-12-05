@@ -132,16 +132,14 @@ async function bootApp() {
     console.warn('AgriChain ledger init fallback:', err?.message || err);
   });
 
-  // Re-render active view if on a ledger-backed route after live chain hydration completes
-  if (parseRoute().view !== 'home') {
-    renderRoute({ skipHomeScroll: true });
-  }
+  // Re-render active view after live chain hydration completes
+  renderRoute({ skipHomeScroll: true });
 
   if (typeof window !== 'undefined' && window.ethereum?.on) {
     const syncWalletEvent = async () => {
       if (getConnectionInfo().isLive) {
         await initLedgerConnection(getConnectionInfo().address).catch(() => {});
-        if (parseRoute().view !== 'home') renderRoute({ skipHomeScroll: true });
+        renderRoute({ skipHomeScroll: true });
       } else {
         await refreshLiveLedger().catch(() => {});
       }
