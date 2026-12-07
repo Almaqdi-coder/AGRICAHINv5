@@ -6,6 +6,76 @@ import { renderWorkspaceView } from './views/workspaces.js';
 
 const viewport = document.getElementById('main-viewport');
 let activeCleanup = null;
+let isSyncingResponsiveGrid = false;
+
+export function applyResponsiveGridSystem(root = viewport, routeView = '') {
+  if (!root || isSyncingResponsiveGrid) return;
+  isSyncingResponsiveGrid = true;
+  try {
+    if (!root.classList.contains('app-main-grid')) {
+      root.classList.add('app-main-grid');
+    }
+    if (routeView) {
+      root.dataset.routeView = routeView;
+    }
+
+    const wsHost = root.querySelector('#ws-content-host');
+    if (wsHost) {
+      if (!wsHost.classList.contains('ws-dashboard-grid')) {
+        wsHost.classList.add('ws-dashboard-grid');
+      }
+      wsHost.style.removeProperty('display');
+      wsHost.style.removeProperty('flex-direction');
+      wsHost.style.removeProperty('gap');
+    }
+
+    if ((routeView || root.dataset.routeView) === 'ledger') {
+      const ledgerSection = root.querySelector('section.container');
+      if (ledgerSection && !ledgerSection.classList.contains('ledger-dashboard-grid')) {
+        ledgerSection.classList.add('ledger-dashboard-grid');
+      }
+    }
+
+    root.querySelectorAll('.table-wrap > table').forEach((table) => {
+      const wrap = table.parentElement;
+      if (wrap && !wrap.classList.contains('is-responsive-card-table')) {
+        wrap.classList.add('is-responsive-card-table');
+      }
+      if (!table.classList.contains('responsive-stack-table')) {
+        table.classList.add('responsive-stack-table');
+      }
+
+      const headers = Array.from(table.querySelectorAll('thead th')).map((th) =>
+        String(th.textContent || '').replace(/\s+/g, ' ').trim()
+      );
+      if (!headers.length) return;
+
+      table.querySelectorAll('tbody tr').forEach((row) => {
+        const cells = Array.from(row.children).filter((el) => el.tagName === 'TD');
+        cells.forEach((cell, idx) => {
+          if (cell.hasAttribute('colspan') && Number(cell.getAttribute('colspan')) > 1) {
+            if (!cell.classList.contains('is-empty-cell')) {
+              cell.classList.add('is-empty-cell');
+            }
+            if (cell.hasAttribute('data-label')) {
+              cell.removeAttribute('data-label');
+            }
+          } else {
+            const label = headers[idx] || '';
+            if (cell.dataset.label !== label) {
+              cell.dataset.label = label;
+            }
+            if (cell.classList.contains('is-empty-cell')) {
+              cell.classList.remove('is-empty-cell');
+            }
+          }
+        });
+      });
+    });
+  } finally {
+    isSyncingResponsiveGrid = false;
+  }
+}
 
 function parseRoute() {
   const raw = window.location.hash.replace(/^#/, '');
@@ -80,6 +150,7 @@ function renderRoute(options = {}) {
         }
       }
     }
+    applyResponsiveGridSystem(viewport, route.view);
   } catch (err) {
     console.error('AgriChain route render error:', err);
     if (viewport) {
@@ -93,6 +164,7 @@ function renderRoute(options = {}) {
           </div>
         </section>
       `;
+      applyResponsiveGridSystem(viewport, 'error');
     }
   }
 }
@@ -101,6 +173,16 @@ let booted = false;
 async function bootApp() {
   if (booted) return;
   booted = true;
+
+  if (viewport) {
+    viewport.classList.add('app-main-grid');
+    if (typeof MutationObserver !== 'undefined') {
+      const gridObserver = new MutationObserver(() => {
+        applyResponsiveGridSystem(viewport, parseRoute().view);
+      });
+      gridObserver.observe(viewport, { childList: true, subtree: true });
+    }
+  }
 
   const verifyBtn = document.getElementById('header-verify-btn');
   if (verifyBtn) verifyBtn.onclick = () => navigate('verify');
